@@ -1,4 +1,3 @@
-
 name: Daftar Hesab - Automatic Android APK
 
 on:
@@ -14,11 +13,10 @@ jobs:
   build:
     name: Build دفتر حساب
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
-
-      # 1. دریافت سورس بدون Git Checkout
-      # این روش خطای SHA-1 / SHA-256 را دور می‌زند.
+      # 1. دریافت سورس از GitHub بدون git checkout
       - name: دریافت سورس از GitHub API
         shell: bash
         env:
@@ -30,7 +28,7 @@ jobs:
 
           mkdir -p "$RUNNER_TEMP/repository"
 
-          curl -fL \
+          curl -fL --retry 3 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/$REPO/zipball/$BRANCH" \
@@ -48,18 +46,17 @@ jobs:
           fi
 
           echo "REPO_DIR=$REPO_DIR" >> "$GITHUB_ENV"
-
-          echo "Repository downloaded successfully."
+          echo "Repository downloaded: $REPO_DIR"
 
       # 2. نصب Java 17
-      - name: نصب Java
+      - name: نصب Java 17
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      # 3. پیدا کردن آخرین ZIP معتبر
-      - name: شناسایی فایل ZIP پروژه
+      # 3. انتخاب ZIP با بیشترین نسخه (مثلاً DaftarHesab_Android_v1.2.zip)
+      - name: شناسایی آخرین ZIP پروژه
         id: detect
         shell: bash
         run: |
@@ -67,66 +64,61 @@ jobs:
 
           python3 <<'PY'
           import os
+          import re
           import zipfile
           from pathlib import Path, PurePosixPath
 
           repo = Path(os.environ["REPO_DIR"])
+          version_re = re.compile(r"DaftarHesab_Android_v(\d+)(?:\.(\d+))?(?:\.(\d+))?", re.IGNORECASE)
           candidates = []
 
-          for file in repo.rglob("*"):
-              if not file.is_file() or file.suffix.lower() != ".zip":
+          for file in repo.rglob("*.zip"):
+              if not file.is_file():
                   continue
+
+              match = version_re.search(file.name)
+              if not match:
+                  continue
+
+              version = tuple(int(part or 0) for part in match.groups())
 
               try:
                   with zipfile.ZipFile(file) as z:
                       names = set(z.namelist())
-                      roots = set()
+                      valid = False
 
                       for name in names:
                           p = PurePosixPath(name)
-
-                          if p.name not in (
-                              "settings.gradle",
-                              "settings.gradle.kts"
-                          ):
+                          if p.name not in ("settings.gradle", "settings.gradle.kts"):
                               continue
+                          prefix = "" if str(p.parent) == "." else str(p.parent) + "/"
+                          if (prefix + "app/build.gradle" in names
+                                  or prefix + "app/build.gradle.kts" in names):
+                              valid = True
+                              break
 
-                          root = str(p.parent)
-                          prefix = "" if root == "." else root + "/"
-
-                          if (
-                              prefix + "app/build.gradle" in names
-                              or prefix + "app/build.gradle.kts" in names
-                          ):
-                              roots.add(root)
-
-                      if roots:
-                          candidates.append(file)
+                      if valid:
+                          candidates.append((version, file.stat().st_mtime_ns, file))
 
               except (zipfile.BadZipFile, OSError):
                   continue
 
           if not candidates:
               raise SystemExit(
-                  "ERROR: No valid Android source ZIP found!"
+                  "ERROR: No valid DaftarHesab_Android_vX.Y.zip found in repository."
               )
 
-          # در حالت معمول فقط آخرین ZIP در مخزن قرار دارد.
-          # اگر چند فایل باشد، جدیدترین زمان ثبت فایل انتخاب می‌شود.
-          candidates.sort(
-              key=lambda p: (p.stat().st_mtime_ns, str(p)),
-              reverse=True
-          )
-
-          selected = candidates[0]
+          # نسخه‌ی بالاتر برنده است. اگر نسخه برابر بود، فایل جدیدتر انتخاب می‌شود.
+          candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+          selected = candidates[0][2]
 
           print("Selected ZIP:", selected)
 
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"zip_file={selected}\n")
           PY
 
-      # 4. استخراج پروژه
+      # 4. استخراج پروژه و بررسی ساختار
       - name: استخراج پروژه اندروید
         shell: bash
         env:
@@ -136,8 +128,7 @@ jobs:
 
           mkdir -p "$RUNNER_TEMP/android"
 
-          unzip -q -o "$ZIP_FILE" \
-            -d "$RUNNER_TEMP/android"
+          unzip -q -o "$ZIP_FILE" -d "$RUNNER_TEMP/android"
 
           PROJECT_DIR=$(find "$RUNNER_TEMP/android" \
             -type f \
@@ -155,114 +146,74 @@ jobs:
             exit 1
           fi
 
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          if [ ! -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml" ]; then
+            echo "ERROR: AndroidManifest.xml not found."
+            exit 1
+          fi
 
-          echo "Android project:"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Android project: $PROJECT_DIR"
           ls -la "$PROJECT_DIR"
 
-      # 5. انتخاب Gradle
-      # اگر Wrapper وجود داشته باشد همان نسخه استفاده می‌شود.
-      # در غیر این صورت آخرین نسخه پایدار Gradle نصب می‌شود.
-      - name: تنظیم Gradle خودکار
-        id: gradle
-        shell: bash
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          set -euo pipefail
-
-          if [ -f "./gradlew" ]; then
-            chmod +x ./gradlew
-            echo "GRADLE_MODE=wrapper" >> "$GITHUB_OUTPUT"
-            echo "Gradle Wrapper detected."
-          else
-            VERSION=$(curl -fsSL \
-              https://services.gradle.org/versions/current \
-              | python3 -c "import sys,json; print(json.load(sys.stdin)['version'])")
-
-            echo "Installing latest stable Gradle: $VERSION"
-
-            echo "GRADLE_VERSION=$VERSION" >> "$GITHUB_OUTPUT"
-            echo "GRADLE_MODE=installed" >> "$GITHUB_OUTPUT"
-          fi
-
-      # 6. نصب Gradle فقط در صورت نبود Wrapper
-      - name: نصب آخرین Gradle پایدار
-        if: steps.gradle.outputs.GRADLE_MODE == 'installed'
+      # 5. نصب Gradle 8.9 (نسخه‌ی سازگار با AGP 8.7.3)
+      # اگر پروژه Wrapper داشته باشد، از همان استفاده می‌شود.
+      - name: نصب Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: ${{ steps.gradle.outputs.GRADLE_VERSION }}
+          gradle-version: '8.9'
 
-      # 7. بررسی SDK و ساختار
-      - name: بررسی پروژه
-        shell: bash
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          set -euo pipefail
-
-          test -f app/src/main/AndroidManifest.xml
-
-          echo "Android project validation passed."
-
-      # 8. کامپایل APK
+      # 6. ساخت APK دیباگ
       - name: ساخت برنامه دفتر حساب
-        working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
           set -euo pipefail
 
-          if [ -f "./gradlew" ]; then
-            ./gradlew assembleDebug \
-              --no-daemon \
-              --stacktrace
+          cd "$PROJECT_DIR"
+
+          if [ -x ./gradlew ]; then
+            ./gradlew assembleDebug --no-daemon --stacktrace
           else
-            gradle assembleDebug \
-              --no-daemon \
-              --stacktrace
+            gradle assembleDebug --no-daemon --stacktrace
           fi
 
-      # 9. بررسی و آماده‌سازی APK
+      # 7. آماده‌سازی APK
       - name: آماده‌سازی فایل نصب
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p "$GITHUB_WORKSPACE/release"
+          APK_SRC=$(find "$PROJECT_DIR/app/build/outputs/apk/debug" \
+            -maxdepth 1 -type f -name "*.apk" | head -n 1)
 
-          APK_PATH=$(find "$PROJECT_DIR" \
-            -type f \
-            -path "*/build/outputs/apk/debug/*.apk" \
-            ! -path "*/androidTest/*" \
-            | head -n 1)
-
-          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+          if [ -z "$APK_SRC" ]; then
             echo "ERROR: APK not generated."
-            find "$PROJECT_DIR" -path "*/build/outputs/*" -type f || true
+            find "$PROJECT_DIR/app/build/outputs" -type f || true
             exit 1
           fi
 
-          cp "$APK_PATH" \
-            "$GITHUB_WORKSPACE/release/دفتر حساب.apk"
+          mkdir -p "$RUNNER_TEMP/release"
+          cp "$APK_SRC" "$RUNNER_TEMP/release/دفتر حساب.apk"
 
-          echo "APK successfully created."
-          ls -lh "$GITHUB_WORKSPACE/release"
+          echo "APK ready:"
+          ls -lh "$RUNNER_TEMP/release"
 
-      # 10. تحویل فایل APK
+      # 8. انتشار APK
       - name: انتشار فایل نصب
         uses: actions/upload-artifact@v4
         with:
-          name: دفتر حساب
-          path: release/دفتر حساب.apk
+          name: دفتر-حساب-apk
+          path: ${{ runner.temp }}/release/دفتر حساب.apk
           if-no-files-found: error
           retention-days: 30
 
-      # 11. ذخیره گزارش خطا در صورت شکست
+      # 9. گزارش خطا در صورت شکست
       - name: گزارش خطای Build
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: دفتر حساب-Build-Logs
+          name: دفتر-حساب-build-logs
           path: |
-            ${{ env.PROJECT_DIR }}/**/build/reports/
-            ${{ env.PROJECT_DIR }}/**/build/outputs/logs/
+            ${{ runner.temp }}/android/**/build/reports/
+            ${{ runner.temp }}/android/**/build/outputs/logs/
           if-no-files-found: ignore
           retention-days: 14
