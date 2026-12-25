@@ -1,11 +1,8 @@
 
-name: Daftar Hesab - Android APK Build
+name: Daftar Hesab - Automatic APK Builder
 
 on:
   push:
-    branches:
-      - main
-  pull_request:
     branches:
       - main
   workflow_dispatch:
@@ -15,48 +12,144 @@ permissions:
 
 jobs:
   build:
-    name: Build Daftar Hesab APK
+    name: Build دفتر حساب APK
     runs-on: ubuntu-latest
 
     steps:
-      # 1. دریافت فایل‌های ریپازیتوری
-      - name: Checkout Repository
-        uses: actions/checkout@v4
 
-      # 2. شناسایی و استخراج خودکار ZIP
-      - name: Find and Extract Android Project ZIP
+      # 1. دریافت آخرین کد شاخه اصلی
+      - name: دریافت سورس از GitHub
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+          clean: true
+
+      # 2. نصب Java 17
+      - name: نصب Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # 3. شناسایی هوشمند آخرین فایل ZIP
+      - name: شناسایی آخرین ZIP معتبر پروژه
+        id: detect
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          ZIP_FILE="DaftarHesab_Android_Source_v2.zip"
+          python3 <<'PY'
+          import zipfile
+          import subprocess
+          import os
+          from pathlib import Path, PurePosixPath
 
-          if [ ! -f "$ZIP_FILE" ]; then
-            echo "ZIP file not found: $ZIP_FILE"
-            echo "Available ZIP files:"
-            find . -maxdepth 3 -type f -iname "*.zip"
-            exit 1
-          fi
+          candidates = []
+
+          for file in Path(".").rglob("*"):
+              if not file.is_file() or file.suffix.lower() != ".zip":
+                  continue
+
+              if ".git" in file.parts:
+                  continue
+
+              # فایل‌های لاگ و خروجی‌های غیرسورس نادیده گرفته شوند
+              if "log" in file.name.lower():
+                  continue
+
+              try:
+                  with zipfile.ZipFile(file) as archive:
+                      names = archive.namelist()
+
+                      roots = []
+                      for name in names:
+                          p = PurePosixPath(name)
+                          if p.name not in (
+                              "settings.gradle",
+                              "settings.gradle.kts"
+                          ):
+                              continue
+
+                          root = str(p.parent)
+                          prefix = "" if root == "." else root + "/"
+
+                          has_app = any(
+                              prefix + x in names
+                              for x in (
+                                  "app/build.gradle",
+                                  "app/build.gradle.kts"
+                              )
+                          )
+
+                          if has_app:
+                              roots.append(root)
+
+                      if not roots:
+                          continue
+
+                  # زمان آخرین Commit این فایل
+                  result = subprocess.run(
+                      ["git", "log", "-1", "--format=%ct", "--", str(file)],
+                      capture_output=True,
+                      text=True
+                  )
+
+                  commit_time = int(result.stdout.strip()) if result.stdout.strip() else 0
+
+                  candidates.append((
+                      commit_time,
+                      file.stat().st_mtime,
+                      file,
+                      roots[0]
+                  ))
+
+                  print("Valid project ZIP:", file)
+
+              except Exception as error:
+                  print("Ignored:", file, error)
+
+          if not candidates:
+              raise SystemExit(
+                  "ERROR: No valid Android project ZIP found. "
+                  "ZIP must contain settings.gradle and app/build.gradle."
+              )
+
+          candidates.sort(reverse=True)
+
+          _, _, selected, _ = candidates[0]
+
+          print("Selected latest project:", selected)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"zip_file={selected}\n")
+          PY
+
+      # 4. استخراج خودکار ZIP
+      - name: استخراج پروژه
+        id: extract
+        shell: bash
+        run: |
+          set -euo pipefail
 
           mkdir -p "$RUNNER_TEMP/daftarhesab"
 
-          unzip -q -o "$ZIP_FILE" -d "$RUNNER_TEMP/daftarhesab"
+          unzip -q -o "${{ steps.detect.outputs.zip_file }}" \
+            -d "$RUNNER_TEMP/daftarhesab"
 
-          echo "ZIP extracted successfully."
-
-          # پیدا کردن ریشه واقعی پروژه
           PROJECT_DIR=$(find "$RUNNER_TEMP/daftarhesab" \
-            -name settings.gradle.kts \
             -type f \
+            \( -name "settings.gradle.kts" -o -name "settings.gradle" \) \
             -printf '%h\n' | head -n 1)
 
           if [ -z "$PROJECT_DIR" ]; then
-            echo "ERROR: settings.gradle.kts not found!"
+            echo "ERROR: Gradle project root not found."
             exit 1
           fi
 
-          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
-            echo "ERROR: Android app module not found!"
+          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] && \
+             [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
+            echo "ERROR: Android app module not found."
             exit 1
           fi
 
@@ -65,64 +158,71 @@ jobs:
           echo "Project root: $PROJECT_DIR"
           ls -la "$PROJECT_DIR"
 
-      # 3. نصب Java 17
-      - name: Setup JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      # 4. راه‌اندازی Gradle 8.9
-      - name: Setup Gradle
+      # 5. راه‌اندازی Gradle
+      - name: نصب و راه‌اندازی Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      # 5. بررسی ساختار پروژه
-      - name: Validate Android Project
+      # 6. بررسی فایل‌های ضروری
+      - name: بررسی ساختار پروژه
         working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          test -f settings.gradle.kts
-          test -f build.gradle.kts
-          test -f app/build.gradle.kts
-          test -f app/src/main/AndroidManifest.xml
-
-          echo "Project validation successful."
-
-      # 6. ساخت APK
-      - name: Build Debug APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          gradle assembleDebug \
-            --no-daemon \
-            --stacktrace
-
-      # 7. بررسی خروجی APK
-      - name: Verify APK
         run: |
           set -e
 
-          APK_PATH="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          test -f app/src/main/AndroidManifest.xml
 
-          if [ ! -f "$APK_PATH" ]; then
-            echo "ERROR: APK was not generated!"
-            find "$PROJECT_DIR/app/build/outputs" -type f || true
-            exit 1
+          echo "Android project structure is valid."
+
+      # 7. ساخت APK
+      - name: کامپایل برنامه دفتر حساب
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug \
+              --no-daemon \
+              --stacktrace
+          else
+            gradle assembleDebug \
+              --no-daemon \
+              --stacktrace
           fi
+
+      # 8. بررسی و تغییر نام APK
+      - name: آماده‌سازی فایل نصب دفتر حساب
+        shell: bash
+        run: |
+          set -euo pipefail
 
           mkdir -p "$GITHUB_WORKSPACE/release"
 
+          APK_PATH=$(find "$PROJECT_DIR" \
+            -type f \
+            -path "*/build/outputs/apk/debug/*.apk" \
+            ! -path "*/androidTest/*" \
+            | head -n 1)
+
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "ERROR: Debug APK not found."
+            find "$PROJECT_DIR" -path "*/build/outputs/*" -type f || true
+            exit 1
+          fi
+
           cp "$APK_PATH" \
-            "$GITHUB_WORKSPACE/release/DaftarHesab-debug.apk"
+            "$GITHUB_WORKSPACE/release/دفتر حساب.apk"
 
-          echo "APK successfully generated."
-          ls -lh "$GITHUB_WORKSPACE/release"
+          echo "APK created successfully:"
+          ls -lh "$GITHUB_WORKSPACE/release/"
 
-      # 8. تحویل فایل APK برای دانلود
-      - name: Upload APK Artifact
+      # 9. تحویل فایل نصب
+      - name: آپلود APK برای دانلود
         uses: actions/upload-artifact@v4
         with:
-          name: DaftarHesab-Android-APK
-          path: release/DaftarHesab-debug.apk
+          name: دفتر حساب
+          path: release/دفتر حساب.apk
           if-no-files-found: error
           retention-days: 30
