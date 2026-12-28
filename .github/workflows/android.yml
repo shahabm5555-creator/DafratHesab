@@ -4,9 +4,6 @@ on:
   workflow_dispatch:
   push:
     branches: [ "main" ]
-    paths:
-      - "**.zip"
-      - ".github/workflows/android.yml"
 
 permissions:
   contents: read
@@ -17,10 +14,30 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0   # needed to read the commit date of each ZIP
+      # The repository uses SHA-256 object format, which actions/checkout cannot fetch.
+      # Downloading the branch archive through the GitHub API avoids git entirely.
+      - name: Download repository archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/repo-download"
+          curl -fL --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/zipball/$BRANCH" \
+            -o "$RUNNER_TEMP/repo-download/source.zip"
+          unzip -q "$RUNNER_TEMP/repo-download/source.zip" -d "$RUNNER_TEMP/repo-download"
+          REPO_DIR=$(find "$RUNNER_TEMP/repo-download" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          if [ -z "$REPO_DIR" ]; then
+            echo "ERROR: repository archive could not be extracted."
+            exit 1
+          fi
+          echo "REPO_DIR=$REPO_DIR" >> "$GITHUB_ENV"
+          echo "Repository archive ready."
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -33,23 +50,21 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      # Finds every ZIP in the repository (any name) that contains an Android Gradle project
-      # (settings.gradle(.kts) plus app/build.gradle(.kts)). If there are several, the most
-      # recently committed one is used.
+      # Finds every ZIP in the repository, whatever its name, that contains an Android project
+      # (settings.gradle(.kts) plus app/build.gradle(.kts)). If there are several, the newest file is used.
       - name: Find the project ZIP
-        id: find
+        shell: bash
         run: |
           set -euo pipefail
           python3 <<'PY'
-          import os, subprocess, zipfile
+          import os, zipfile
           from pathlib import Path, PurePosixPath
 
-          repo = Path(os.environ["GITHUB_WORKSPACE"])
+          repo = Path(os.environ["REPO_DIR"])
           found = []
 
           for z in repo.rglob("*.zip"):
-              rel = z.relative_to(repo)
-              if ".git" in rel.parts:
+              if not z.is_file():
                   continue
               try:
                   with zipfile.ZipFile(z) as archive:
@@ -67,38 +82,30 @@ jobs:
                   if root + "app/build.gradle" in nameset or root + "app/build.gradle.kts" in nameset:
                       valid = True
                       break
-              if not valid:
-                  continue
-
-              ts = subprocess.run(
-                  ["git", "log", "-1", "--format=%ct", "--", str(rel)],
-                  cwd=repo, capture_output=True, text=True
-              ).stdout.strip()
-              commit_time = int(ts) if ts.isdigit() else 0
-              found.append((commit_time, z.stat().st_mtime_ns, str(rel)))
+              if valid:
+                  found.append((z.stat().st_mtime_ns, str(z)))
 
           if not found:
               raise SystemExit("ERROR: No ZIP with an Android Gradle project (settings + app module) found in the repository.")
 
           found.sort(reverse=True)
           print("Android project ZIPs found:")
-          for _, _, rel in found:
-              print(" -", rel)
-          print("Using:", found[0][2])
+          for _, path in found:
+              print(" -", path)
+          print("Using:", found[0][1])
 
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"zip_path={found[0][2]}\n")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"PROJECT_ZIP={found[0][1]}\n")
           PY
 
       - name: Extract project
-        env:
-          ZIP_PATH: ${{ steps.find.outputs.zip_path }}
+        shell: bash
         run: |
           set -euo pipefail
           DEST="$RUNNER_TEMP/android"
           rm -rf "$DEST"
           mkdir -p "$DEST"
-          unzip -q "$GITHUB_WORKSPACE/$ZIP_PATH" -d "$DEST"
+          unzip -q "$PROJECT_ZIP" -d "$DEST"
 
           SETTINGS=$(find "$DEST" -type f \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1)
           if [ -z "$SETTINGS" ]; then
@@ -106,19 +113,19 @@ jobs:
             exit 1
           fi
           PROJECT_DIR=$(dirname "$SETTINGS")
-
           if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] && [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
             echo "ERROR: app module not found in $PROJECT_DIR"
             exit 1
           fi
-
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Project extracted to: $PROJECT_DIR"
 
       - name: Restore signing key from secret
+        shell: bash
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
+          set -euo pipefail
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/signing.jks"
             echo "Signing key restored."
@@ -127,6 +134,7 @@ jobs:
           fi
 
       - name: Build debug APK
+        shell: bash
         working-directory: ${{ env.PROJECT_DIR }}
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/signing.jks
@@ -143,6 +151,7 @@ jobs:
           fi
 
       - name: Collect APK
+        shell: bash
         run: |
           set -euo pipefail
           APK=$(find "$PROJECT_DIR/app/build/outputs/apk/debug" -maxdepth 1 -name "*.apk" | head -n 1)
