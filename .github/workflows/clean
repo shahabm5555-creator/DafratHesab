@@ -1,0 +1,22 @@
+name: Cleanup Old Workflow Runs
+
+on:
+  schedule:
+    # هر روز ساعت ۰۰:۱۴ بامداد به وقت ایران (۲۰:۴۴ UTC روز قبل)
+    - cron: '44 22 * * *'
+  workflow_dispatch: # امکان اجرای دستی از تب Actions
+
+jobs:
+  delete-old-runs:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write   # نیاز برای حذف ورک‌فلوها
+      contents: read   # نیاز برای خواندن اطلاعات مخزن
+    steps:
+      - name: Delete old workflow runs (keep last 10)
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 0        # ۰ یعنی بر اساس روز محدود نکن
+          keep_minimum_runs: 10 # فقط ۱۰ اجرای آخر باقی بمانند
