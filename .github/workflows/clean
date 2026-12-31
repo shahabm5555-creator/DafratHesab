@@ -3,7 +3,7 @@ name: Cleanup Old Workflow Runs
 on:
   schedule:
     # هر روز ساعت ۰۰:۱۴ بامداد به وقت ایران (۲۰:۴۴ UTC روز قبل)
-    - cron: '44 22 * * *'
+    - cron: '06 02 * * *'
   workflow_dispatch: # امکان اجرای دستی از تب Actions
 
 jobs:
